@@ -1,0 +1,38 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: orders_db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: orders
+    ports:
+      # Host 5433, not 5432 -- 5432 is commonly already taken by another
+      # local Postgres. Container-internal port is unchanged.
+      - "5433:5432"
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro
+      - orders_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d orders"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  api:
+    build: .
+    container_name: orders_api
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      # Inside the compose network the db is reachable on its container port.
+      DATABASE_URL: postgres://postgres:postgres@db:5432/orders
+      LOG_LEVEL: info
+    ports:
+      - "3000:3000"
+
+volumes:
+  orders_pgdata:
