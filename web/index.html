@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>orders-realtime</title>
+    <style>
+      :root {
+        --bg: #0f1115;
+        --panel: #171a21;
+        --border: #262b36;
+        --text: #e6e9ef;
+        --muted: #8b93a7;
+        --accent: #4c8dff;
+        --pending: #d98b2b;
+        --shipped: #4c8dff;
+        --delivered: #2fa85a;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: 2rem 1.5rem;
+        background: var(--bg);
+        color: var(--text);
+        font: 14px/1.5 ui-sans-serif, -apple-system, "Segoe UI", system-ui, sans-serif;
+      }
+      main { max-width: 1000px; margin: 0 auto; }
+      header { display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap; margin-bottom: 0.25rem; }
+      h1 { font-size: 1.25rem; margin: 0; font-weight: 600; }
+      .sub { color: var(--muted); margin: 0 0 1.5rem; }
+      .status {
+        display: inline-flex; align-items: center; gap: 0.5rem;
+        padding: 0.25rem 0.7rem; border-radius: 999px;
+        border: 1px solid var(--border); background: var(--panel);
+        font-size: 0.8rem; color: var(--muted);
+      }
+      .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+      .status[data-state="live"] .dot { background: var(--delivered); box-shadow: 0 0 0 3px rgba(47,168,90,0.15); }
+      .status[data-state="reconnecting"] .dot { background: var(--pending); }
+      .status[data-state="down"] .dot { background: #d9534f; }
+
+      .stats { display: flex; gap: 1.5rem; flex-wrap: wrap; margin-bottom: 1rem; color: var(--muted); font-size: 0.8rem; }
+      .stats b { color: var(--text); font-variant-numeric: tabular-nums; font-weight: 600; }
+
+      .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+      .panel + .panel { margin-top: 1.25rem; }
+      .panel h2 { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em;
+        color: var(--muted); margin: 0; padding: 0.85rem 1rem; border-bottom: 1px solid var(--border); font-weight: 600; }
+
+      table { width: 100%; border-collapse: collapse; }
+      th, td { text-align: left; padding: 0.7rem 1rem; border-bottom: 1px solid var(--border); }
+      th { color: var(--muted); font-weight: 500; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+      tbody tr:last-child td { border-bottom: none; }
+      td.id { font-variant-numeric: tabular-nums; color: var(--muted); }
+
+      .badge { display: inline-block; padding: 0.15rem 0.6rem; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
+      .badge.pending { background: rgba(217,139,43,0.15); color: var(--pending); }
+      .badge.shipped { background: rgba(76,141,255,0.15); color: var(--shipped); }
+      .badge.delivered { background: rgba(47,168,90,0.15); color: var(--delivered); }
+
+      @keyframes flash { from { background: rgba(76,141,255,0.22); } to { background: transparent; } }
+      tr.changed td { animation: flash 1.2s ease-out; }
+
+      .log { margin: 0; padding: 0.5rem 0; max-height: 240px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; }
+      .log li { list-style: none; padding: 0.3rem 1rem; display: flex; gap: 0.75rem; }
+      .log .seq { color: var(--muted); min-width: 3.5rem; }
+      .log .op { font-weight: 700; min-width: 4.5rem; }
+      .op.INSERT { color: var(--delivered); }
+      .op.UPDATE { color: var(--shipped); }
+      .op.DELETE { color: #d9534f; }
+      .op.REPLAY, .op.SYSTEM { color: var(--pending); }
+      .empty { padding: 1.5rem 1rem; color: var(--muted); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>orders-realtime</h1>
+        <span class="status" id="status" data-state="connecting">
+          <span class="dot"></span><span id="status-text">connecting…</span>
+        </span>
+      </header>
+      <p class="sub">
+        No polling. Every row below updates because a Postgres trigger announced the change —
+        try editing the table directly in <code>psql</code>.
+      </p>
+
+      <div class="stats">
+        <span>last seq <b id="stat-seq">—</b></span>
+        <span>events <b id="stat-events">0</b></span>
+        <span>replayed <b id="stat-replayed">0</b></span>
+        <span>reconnects <b id="stat-reconnects">0</b></span>
+      </div>
+
+      <section class="panel">
+        <h2>Orders</h2>
+        <table>
+          <thead>
+            <tr><th>ID</th><th>Customer</th><th>Product</th><th>Status</th><th>Updated</th></tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div class="empty" id="empty" hidden>No orders.</div>
+      </section>
+
+      <section class="panel">
+        <h2>Event log</h2>
+        <ul class="log" id="log"></ul>
+      </section>
+    </main>
+
+    <script type="module">
+      /**
+       * The client is deliberately thin. It holds a map of orders keyed by id
+       * and applies each event to it. Events are applied idempotently and
+       * out-of-order-safe, which is what lets the server guarantee
+       * at-least-once delivery instead of the much harder exactly-once.
+       */
+      const orders = new Map();
+      const seen = new Set();
+      let lastSeq = 0;
+      let events = 0, replayed = 0, reconnects = 0, everConnected = false;
+
+      const $ = (id) => document.getElementById(id);
+
+      function setStatus(state, text) {
+        $('status').dataset.state = state;
+        $('status-text').textContent = text;
+      }
+
+      function render(changedIds = new Set()) {
+        const rows = [...orders.values()].sort((a, b) => a.id - b.id);
+        $('empty').hidden = rows.length > 0;
+        $('rows').innerHTML = rows
+          .map(
+            (o) => `<tr class="${changedIds.has(o.id) ? 'changed' : ''}">
+              <td class="id">${o.id}</td>
+              <td>${escapeHtml(o.customer_name)}</td>
+              <td>${escapeHtml(o.product_name)}</td>
+              <td><span class="badge ${o.status}">${o.status}</span></td>
+              <td class="id">${new Date(o.updated_at).toLocaleTimeString()}</td>
+            </tr>`,
+          )
+          .join('');
+
+        $('stat-seq').textContent = lastSeq || '—';
+        $('stat-events').textContent = events;
+        $('stat-replayed').textContent = replayed;
+        $('stat-reconnects').textContent = reconnects;
+      }
+
+      function log(op, detail) {
+        const li = document.createElement('li');
+        li.innerHTML = `<span class="seq">${lastSeq || '·'}</span><span class="op ${op}">${op}</span><span>${escapeHtml(detail)}</span>`;
+        $('log').prepend(li);
+        while ($('log').children.length > 100) $('log').lastChild.remove();
+      }
+
+      function escapeHtml(value) {
+        return String(value).replace(/[&<>"']/g, (c) =>
+          ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+        );
+      }
+
+      function applyChange(event) {
+        // Deduplicate by seq: a reconnect can legitimately redeliver events
+        // that arrived just before the connection dropped.
+        if (seen.has(event.seq)) return;
+        seen.add(event.seq);
+
+        if (event.seq > lastSeq) lastSeq = event.seq;
+        events += 1;
+
+        if (event.op === 'DELETE') orders.delete(event.orderId);
+        else orders.set(event.orderId, event.order);
+
+        log(event.op, `order ${event.orderId} — ${event.order.customer_name} / ${event.order.product_name}`);
+        render(new Set([event.orderId]));
+      }
+
+      function connect() {
+        // EventSource reconnects on its own and resends Last-Event-ID from the
+        // `id:` of the last frame it saw, so resuming needs no code here.
+        const source = new EventSource('/stream');
+
+        source.addEventListener('open', () => {
+          if (everConnected) {
+            reconnects += 1;
+            log('SYSTEM', 'reconnected — replaying anything missed');
+          }
+          everConnected = true;
+          setStatus('live', 'live');
+          render();
+        });
+
+        source.addEventListener('snapshot', (e) => {
+          const frame = JSON.parse(e.data);
+          orders.clear();
+          for (const order of frame.orders) orders.set(order.id, order);
+          lastSeq = frame.seq;
+          log('SYSTEM', `snapshot — ${frame.orders.length} orders at seq ${frame.seq}`);
+          render();
+        });
+
+        source.addEventListener('resumed', (e) => {
+          const frame = JSON.parse(e.data);
+          replayed += frame.count;
+          log('REPLAY', `resumed from seq ${frame.from} — ${frame.count} event(s) missed while away`);
+          render();
+        });
+
+        source.addEventListener('change', (e) => {
+          applyChange(JSON.parse(e.data).event);
+        });
+
+        source.addEventListener('resync', (e) => {
+          log('SYSTEM', `server asked for resync: ${JSON.parse(e.data).reason}`);
+        });
+
+        source.addEventListener('error', () => {
+          setStatus(source.readyState === EventSource.CLOSED ? 'down' : 'reconnecting',
+                    source.readyState === EventSource.CLOSED ? 'disconnected' : 'reconnecting…');
+        });
+      }
+
+      render();
+      connect();
+    </script>
+  </body>
+</html>
