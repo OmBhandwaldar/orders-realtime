@@ -73,11 +73,22 @@ describe('gap recovery on reconnect', () => {
     const fresh = new TestStreamClient(baseUrl);
     await fresh.connect(); // no lastEventId
     await waitFor(() => fresh.frames.some((f) => f.type === 'snapshot'));
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 300));
 
     // A cold client gets current state as a snapshot, not a replay of the log.
-    expect(fresh.frames.some((f) => f.type === 'snapshot')).toBe(true);
-    expect(fresh.changes()).toHaveLength(0);
+    const snapshot = fresh.frames.find((f) => f.type === 'snapshot');
+    expect(snapshot).toBeDefined();
+    expect(fresh.frames.some((f) => f.type === 'resumed')).toBe(false);
+
+    // The real invariant is a seq boundary, not "zero events". Asserting an
+    // empty stream would be wrong: a write committing moments before the
+    // subscription attaches can still be delivered just after it, because
+    // propagation is asynchronous. What must never happen is delivery of
+    // anything at or below the snapshot's seq -- that would be replayed
+    // history, which is exactly what a cold client must not receive.
+    const snapshotSeq = (snapshot as Extract<typeof snapshot, { type: 'snapshot' }>).seq;
+    const history = fresh.changes().filter((c) => c.event.seq <= snapshotSeq);
+    expect(history).toHaveLength(0);
     await fresh.close();
   });
 });

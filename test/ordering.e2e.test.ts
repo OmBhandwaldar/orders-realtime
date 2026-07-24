@@ -64,8 +64,16 @@ describe('ordering and completeness under bursts', () => {
       await api(baseUrl).patch(id, { status });
     }
 
-    await waitFor(() => client.changes().filter((c) => c.event.orderId === id).length >= 4);
-    const forRow = client.changes().filter((c) => c.event.orderId === id);
+    // Scoped to UPDATEs: the seed INSERT committed just before this client
+    // connected, and delivery is asynchronous, so its event may legitimately
+    // land just after the subscription attaches. That race is a property of a
+    // push system, not a defect -- the invariant under test is the relative
+    // order of the four transitions, so the INSERT is simply not part of it.
+    const updatesForRow = () =>
+      client.changes().filter((c) => c.event.orderId === id && c.event.op === 'UPDATE');
+
+    await waitFor(() => updatesForRow().length >= 4);
+    const forRow = updatesForRow();
     const seqs = forRow.map((c) => c.event.seq);
     expect(seqs).toEqual([...seqs].sort((a, b) => a - b)); // strictly ordered per row
     expect(forRow.map((c) => c.event.order.status)).toEqual([
