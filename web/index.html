@@ -114,7 +114,7 @@
        * The client is deliberately thin. It holds a map of orders keyed by id
        * and applies each event to it. Events are applied idempotently and
        * out-of-order-safe, which is what lets the server guarantee
-       * at-least-once delivery instead of the much harder exactly-once.
+       * atleast-once delivery instead of the much harder exactly-once.
        */
       const orders = new Map();
       const seen = new Set();
